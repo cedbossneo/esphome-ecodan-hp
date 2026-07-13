@@ -22,7 +22,7 @@ env:
   FORK: cedbossneo/esphome-ecodan-hp
   BOARD: esp32-wroom
   ZONE: z2
-  LANG: fr
+  LANG: en
 
 jobs:
   sync-build:
