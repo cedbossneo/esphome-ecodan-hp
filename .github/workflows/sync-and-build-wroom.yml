@@ -21,7 +21,7 @@ env:
   UPSTREAM: gekkekoe/esphome-ecodan-hp
   FORK: cedbossneo/esphome-ecodan-hp
   BOARD: esp32-wroom
-  ZONE: z1
+  ZONE: z2
   LANG: fr
 
 jobs:
@@ -93,6 +93,12 @@ jobs:
                s#ecodan-labels-en.yaml,#ecodan-labels-${LANG}.yaml,#g; \
                s#confs/wifi.yaml#confs/wifi-ota.yaml#g; \
                \#confs/led.yaml#d" ecodan-esphome.yaml > build.yaml
+
+          # ZONE=z2 : active la Zone 2 (climate + server-control-z2)
+          if [ "$ZONE" = "z2" ]; then
+            sed -i "s@#confs/zone2.yaml@confs/zone2.yaml@g; \
+                    s@#confs/server-control-z2.yaml@confs/server-control-z2.yaml@g" build.yaml
+          fi
 
           # version projet = tag court (<30 chars, requis par ESPHome), source manifest = fork
           sed "s#gekkekoe/esphome-ecodan-hp#${FORK}#g; \
