@@ -1,0 +1,50 @@
+substitutions:
+  # --- ESP32-WROOM-32 (Xtensa LX6) : pins CN105 repris du firmware ECODAN_Bridge ---
+  uart_rx_pin: "27"   # ESP reçoit  <- CN105 TX
+  uart_tx_pin: "26"   # ESP émet    -> CN105 RX
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendlyName}
+  platformio_options:
+    board_build.flash_mode: dio
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    version: recommended
+    sdkconfig_options:
+      COMPILER_OPTIMIZATION_SIZE: y
+      CONFIG_FREERTOS_USE_TRACE_FACILITY: y
+      CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS: y
+      CONFIG_FREERTOS_USE_STATS_FORMATTING_FUNCTIONS: y
+
+uart:
+  id: uart_ecodan
+  rx_pin:
+    number: GPIO${uart_rx_pin}
+    mode:
+      input: true
+      pullup: true
+  tx_pin:
+    number: GPIO${uart_tx_pin}
+    mode:
+      output: true
+  baud_rate: 2400
+  parity: EVEN
+  stop_bits: 1
+  debug:
+    direction: BOTH
+    dummy_receiver: false
+    after:
+      delimiter: "\n"
+    sequence:
+      - lambda: UARTDebug::log_hex(direction, bytes, ' ');
+
+sensor:
+  - platform: internal_temperature
+    name: ${internal_esp_temperature}
+    entity_category: diagnostic
+    unit_of_measurement: "°C"
+    device_class: temperature
