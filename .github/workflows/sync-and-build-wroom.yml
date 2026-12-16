@@ -1,8 +1,10 @@
 name: Sync upstream & build WROOM firmware
 
-# Detecte une nouvelle release chez gekkekoe, fusionne le code upstream dans ce fork
-# (en preservant les fichiers custom WROOM), compile la variante esp32-wroom / z1 / fr,
+# Detecte une nouvelle release chez gekkekoe, recupere le code de ce tag a cote du fork,
+# y ajoute la carte WROOM, compile la variante esp32-wroom (zone et langue ci-dessous),
 # publie les binaires + un manifest.json pour que Home Assistant propose l'update.
+# Rien n'est fusionne dans main : GITHUB_TOKEN n'a pas le droit de pousser un commit
+# qui modifie .github/workflows, ce qui bloquait la synchronisation depuis 2026-07-20.
 
 on:
   schedule:
@@ -13,6 +15,10 @@ on:
         description: "Forcer le build meme sans nouvelle release upstream"
         type: boolean
         default: false
+      tag:
+        description: "Release upstream a compiler (vide = derniere stable)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -22,7 +28,7 @@ env:
   FORK: cedbossneo/esphome-ecodan-hp
   BOARD: esp32-wroom
   ZONE: z2
-  LANG: en
+  LANGUAGE: en   # pas LANG : c'est la locale du shell
 
 jobs:
   sync-build:
@@ -38,8 +44,9 @@ jobs:
         id: ver
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ github.event.inputs.tag }}
         run: |
-          UP_TAG=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
+          UP_TAG=${REQUESTED_TAG:-$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)}
           MY_TAG=$(gh release view --repo "$FORK" --json tagName -q .tagName 2>/dev/null || echo "none")
           echo "Upstream release: $UP_TAG"
           echo "Fork release:     $MY_TAG"
@@ -52,20 +59,26 @@ jobs:
             echo "::notice::Deja a jour ($MY_TAG) - rien a faire."
           fi
 
-      - name: Merge upstream code (preserve fichiers WROOM)
+      - name: Fetch upstream sources at release tag
         if: steps.ver.outputs.build == 'yes'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.up_tag }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git remote add upstream "https://github.com/${UPSTREAM}.git"
-          git fetch upstream main --tags
-          git merge --no-edit -X theirs upstream/main || true
-          # nos fichiers custom sont neufs -> pas de conflit; on securise quand meme
-          git checkout --ours confs/esp32-wroom.yaml json/manifest-esp32.json \
-            .github/workflows/sync-and-build-wroom.yml 2>/dev/null || true
-          git add -A
-          git commit -m "sync: merge upstream ${{ steps.ver.outputs.up_tag }}" || echo "rien a committer"
-          git push origin main
+          git clone --depth 1 --branch "$TAG" "https://github.com/${UPSTREAM}.git" src
+          cp confs/esp32-wroom.yaml src/confs/
+          {
+            echo "TAG=$TAG"
+            echo "PREFIX=${BOARD}-${ZONE}-${LANGUAGE}-${TAG}"
+            echo "MANIFEST=manifest-${BOARD}-${ZONE}-${LANGUAGE}"
+          } >> "$GITHUB_ENV"
+
+          # meme version d'ESPHome que le binaire officiel de cette release
+          gh release download "$TAG" --repo "$UPSTREAM" \
+            --pattern "esp32s3-${ZONE}-${LANGUAGE}-${TAG}.ota.bin" --output upstream.bin
+          ESPHOME_VERSION=$(strings upstream.bin | grep -oE '^20[0-9]{2}\.[0-9]{1,2}\.[0-9]+$' | sort | uniq -c | sort -rn | awk 'NR==1{print $2}')
+          test -n "$ESPHOME_VERSION"
+          echo "ESPHOME_VERSION=$ESPHOME_VERSION" >> "$GITHUB_ENV"
 
       - name: Setup Python
         if: steps.ver.outputs.build == 'yes'
@@ -73,50 +86,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Prepare build.yaml (WROOM / z1 / fr, sans credentials wifi)
+      - name: Prepare build.yaml
         if: steps.ver.outputs.build == 'yes'
-        run: |
-          TAG="${{ steps.ver.outputs.up_tag }}"
-          PREFIX="${BOARD}-${ZONE}-${LANG}-${TAG}"
-          MANIFEST="manifest-${BOARD}-${ZONE}-${LANG}"
-          echo "TAG=$TAG"           >> "$GITHUB_ENV"
-          echo "PREFIX=$PREFIX"     >> "$GITHUB_ENV"
-          echo "MANIFEST=$MANIFEST" >> "$GITHUB_ENV"
-
-          echo "wifi_ssid: dummy" > secrets.yaml
-          echo "wifi_password: dummydummydummy" >> secrets.yaml
-
-          # tout pointe vers le fork ; on swap le board vers esp32-wroom, la langue fr,
-          # le wifi sans credentials, et on retire le LED (propre au S3)
-          sed "s#gekkekoe/esphome-ecodan-hp#${FORK}#g; \
-               s#confs/esp32s3.yaml,#confs/esp32-wroom.yaml,#g; \
-               s#ecodan-labels-en.yaml,#ecodan-labels-${LANG}.yaml,#g; \
-               s#confs/wifi.yaml#confs/wifi-ota.yaml#g; \
-               \#confs/led.yaml#d" ecodan-esphome.yaml > build.yaml
-
-          # ZONE=z2 : active la Zone 2 (climate + server-control-z2)
-          if [ "$ZONE" = "z2" ]; then
-            sed -i "s@#confs/zone2.yaml@confs/zone2.yaml@g; \
-                    s@#confs/server-control-z2.yaml@confs/server-control-z2.yaml@g" build.yaml
-          fi
-
-          # version projet = tag court (<30 chars, requis par ESPHome), source manifest = fork
-          sed "s#gekkekoe/esphome-ecodan-hp#${FORK}#g; \
-               s#manifest.json#${MANIFEST}.json#g; \
-               s#FIRMWARE_VERSION#${TAG}#g" confs/ota.yaml > ota.yaml
-          echo "<<: !include ota.yaml" >> build.yaml
-
-          echo "----- build.yaml -----"; cat build.yaml
-          echo "----- ota.yaml -----"; cat ota.yaml
+        working-directory: src
+        run: python3 ../scripts/prepare_wroom_build.py
 
       - name: Install ESPHome & compile
         if: steps.ver.outputs.build == 'yes'
+        working-directory: src
         run: |
-          pip install wheel esphome
+          pip install wheel "esphome==${ESPHOME_VERSION}"
           esphome compile build.yaml
-          B=.esphome/build/ecodan-heatpump/.pioenvs/ecodan-heatpump
-          cp "$B/firmware.ota.bin"     "${PREFIX}.ota.bin"
-          cp "$B/firmware.factory.bin" "${PREFIX}.factory.bin"
+          B=.esphome/build/ecodan-heatpump/build
+          cp "$B/firmware.ota.bin"     "../${PREFIX}.ota.bin"
+          cp "$B/firmware.factory.bin" "../${PREFIX}.factory.bin"
 
       - name: Create release & publish assets
         if: steps.ver.outputs.build == 'yes'
@@ -132,8 +115,19 @@ jobs:
 
           # cree la release si absente (idempotent), puis (re)upload les assets
           gh release view "$TAG" --repo "$FORK" >/dev/null 2>&1 || \
-            gh release create "$TAG" --repo "$FORK" \
+            gh release create "$TAG" --repo "$FORK" --latest \
               --title "WROOM $TAG (auto-sync upstream)" \
-              --notes "Build automatique de la variante esp32-wroom / z1 / fr, synchronisee depuis ${UPSTREAM}@${TAG}."
+              --notes "Build automatique de la variante ${BOARD} / ${ZONE} / ${LANGUAGE}, compilee depuis ${UPSTREAM}@${TAG}."
           gh release upload --clobber "$TAG" --repo "$FORK" \
             "${PREFIX}.ota.bin" "${PREFIX}.factory.bin" "${MANIFEST}.json"
+
+      # GitHub desactive les workflows planifies apres 60 jours sans commit
+      - name: Record built version
+        if: steps.ver.outputs.build == 'yes'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          echo "$TAG" > json/last-wroom-build.txt
+          git add json/last-wroom-build.txt
+          git diff --cached --quiet || git commit -m "chore: WROOM build $TAG"
+          git push origin main
